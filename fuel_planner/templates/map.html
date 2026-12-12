@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Fuel route planner</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+          integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+    <style>
+        :root { color-scheme: light; color: #162721; background: #f8f6ef; font: 16px/1.5 system-ui, sans-serif }
+        * { box-sizing: border-box }
+        body { margin: 0 }
+        main { width: min(1160px, 100%); margin: 0 auto; padding: 42px 24px 28px }
+        h1 { font: 600 clamp(2rem, 5vw, 3.5rem)/1.06 Georgia, serif; margin: 0 0 12px }
+        h2 { margin: 0 0 12px; font-size: 1rem }
+        p { margin: 0 0 18px }
+        form { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 12px; margin-bottom: 22px }
+        label { display: grid; gap: 5px; font-size: .9rem; font-weight: 650 }
+        input, button { padding: 12px 14px; font: inherit; border: 1px solid #9aa9a0; border-radius: 6px }
+        input { width: 100%; background: white; color: #162721 }
+        button { background: #145640; color: white; border-color: #145640; font-weight: 700; cursor: pointer }
+        button:disabled { opacity: .75; cursor: progress }
+        :focus-visible { outline: solid 3px #cf6e3c; outline-offset: 3px }
+        .results { display: grid; grid-template-columns: minmax(0, 3fr) minmax(255px, 2fr); gap: 16px }
+        .surface { border: 1px solid #d6ddd3; background: white; border-radius: 10px; overflow: hidden }
+        #map { min-height: 485px; background: #eaf0eb }
+        #map-notice { padding: 20px }
+        .details { padding: 20px }
+        .metrics { display: grid; grid-template-columns: 1fr 1fr; margin: 0 0 12px; gap: 12px }
+        dt { font-size: .82rem; color: #456357 }
+        dd { margin: 0; font: 600 1.5rem Georgia, serif }
+        ol { margin: 0; padding-left: 1.25rem }
+        li { padding: 8px 0; border-top: 1px solid #e4e8e3 }
+        #status, #coverage, .note { font-size: .9rem; color: #456357 }
+        [data-error="true"] { color: #a32f18 !important }
+        #coverage { margin-top: 14px }
+        .stop-marker { display: grid; place-items: center; border-radius: 50%; border: 2px solid white;
+            background: #a74420; color: white; font-weight: 700 }
+        @media (max-width: 690px) { form, .results { grid-template-columns: 1fr } #map { min-height: 360px } main { padding-top: 26px } }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Fuel route planner</h1>
+    <p class="note">{% if routing_mode == "fixture" %}Offline demo using synthetic stops and prices.{% elif routing_mode == "recorded" %}Recorded Los Angeles–Dallas route using imported station prices.{% else %}Driving routes across the U.S. using the imported station prices.{% endif %}</p>
+    <form id="planner">
+        <label>Start <input name="start" required maxlength="256"
+               value="{% if routing_mode == 'fixture' %}Demo Origin{% else %}Los Angeles, CA{% endif %}"></label>
+        <label>Finish <input name="finish" required maxlength="256"
+               value="{% if routing_mode == 'fixture' %}Demo Finish{% else %}Dallas, TX{% endif %}"></label>
+        <button>Plan route</button>
+    </form>
+    <div class="results">
+        <div id="map" class="surface" role="region" aria-label="Route and refueling map">
+            <p id="map-notice" role="status" hidden>The map is unavailable. The fuel plan is shown beside it.</p>
+        </div>
+        <section class="surface details">
+            <h2>Fuel plan</h2>
+            <p id="status" role="status">Enter two locations to see the route and fuel stops.</p>
+            <div id="summary" hidden>
+                <dl class="metrics">
+                    <div><dt>En-route fuel spend</dt><dd id="cost"></dd></div>
+                    <div><dt>Estimated driving miles</dt><dd id="distance"></dd></div>
+                </dl>
+                <p id="fuel-assumptions" class="note"></p>
+                <ol id="stops"></ol>
+                <p id="coverage"></p>
+            </div>
+        </section>
+    </div>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+    const form = document.querySelector("#planner");
+    const button = form.querySelector("button");
+    const status = document.querySelector("#status");
+    const summary = document.querySelector("#summary");
+    const map = window.L ? L.map("map").setView([37, -97], 4) : null;
+    let routeLayer;
+    const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+    const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+
+    if (map) {
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            maxZoom: 19,
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+        }).addTo(map);
+    } else {
+        document.querySelector("#map-notice").hidden = false;
+    }
+
+    function showMap(features, source) {
+        if (!map) return;
+        if (routeLayer) routeLayer.remove();
+        routeLayer = L.geoJSON(features, {
+            style: { color: "#145640", weight: 5 },
+            pointToLayer(feature, position) {
+                const { role, order } = feature.properties;
+                if (role === "stop") {
+                    const badge = document.createElement("span");
+                    badge.textContent = String(order);
+                    return L.marker(position, {
+                        title: feature.properties.name,
+                        icon: L.divIcon({ className: "stop-marker", html: badge, iconSize: [26, 26] }),
+                    });
+                }
+                return L.circleMarker(position, { radius: 6, weight: 2, fillOpacity: 1, color: "#145640" });
+            },
+            onEachFeature(feature, layer) {
+                if (feature.properties.name) {
+                    const label = document.createElement("span");
+                    label.textContent = feature.properties.name;
+                    layer.bindPopup(label);
+                }
+            },
+            attribution: source === "Geoapify" ? '<a href="https://www.geoapify.com/">Geoapify</a>' : "",
+        }).addTo(map);
+        map.fitBounds(routeLayer.getBounds(), { padding: [30, 30], maxZoom: 14 });
+    }
+
+    function showPlan(plan) {
+        document.querySelector("#cost").textContent = currency.format(plan.total_spend_usd);
+        document.querySelector("#distance").textContent = number.format(plan.route_miles + plan.estimated_access_miles);
+        const { starting_gallons, starting_fuel_prepaid, miles_per_gallon } = plan.assumptions;
+        const startingFuel = starting_fuel_prepaid ? "prepaid gallons" : "gallons";
+        document.querySelector("#fuel-assumptions").textContent =
+            `Starts with ${starting_gallons} ${startingFuel} at ${miles_per_gallon} mpg. Mileage includes estimated station access.`;
+        const rows = plan.stops.map(stop => {
+            const row = document.createElement("li");
+            const title = document.createElement("strong");
+            title.textContent = stop.name;
+            const detail = document.createElement("div");
+            detail.textContent = `${number.format(stop.gallons_purchased)} gal · ${currency.format(stop.cost_usd)} · mile ${number.format(stop.route_mile)}`;
+            row.append(title, detail);
+            return row;
+        });
+        document.querySelector("#stops").replaceChildren(...rows);
+        const details = plan.diagnostics;
+        const stats = [
+            details.source,
+            `${details.candidate_count} route candidates`,
+            `${details.provider_calls} backend provider calls`,
+        ];
+        if (details.source_domestic_stations) {
+            stats.push(`${number.format(details.matched_domestic_stations)} of ${number.format(details.source_domestic_stations)} verified station IDs`);
+        }
+        document.querySelector("#coverage").textContent = stats.join(" · ");
+        summary.hidden = false;
+        status.textContent = rows.length ? `${rows.length} fuel stops` : "The starting fuel covers this trip.";
+        showMap(plan.map, details.source);
+    }
+
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        button.disabled = true;
+        status.dataset.error = "false";
+        status.textContent = "Planning route…";
+        summary.hidden = true;
+        if (routeLayer) routeLayer.remove();
+        try {
+            const response = await fetch("/api/v1/fuel-plans", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(Object.fromEntries(new FormData(form))),
+            });
+            const result = await response.json();
+            if (!response.ok) {
+                status.dataset.error = "true";
+                const gap = result.error.farthest_reachable_station_mile;
+                status.textContent = result.error.message;
+                if (typeof gap === "number") {
+                    status.textContent += ` Farthest reachable route position is mile ${number.format(gap)}.`;
+                }
+                return;
+            }
+            showPlan(result);
+        } catch {
+            status.dataset.error = "true";
+            status.textContent = "The route could not be loaded.";
+        } finally {
+            button.disabled = false;
+        }
+    });
+</script>
+</body>
+</html>
