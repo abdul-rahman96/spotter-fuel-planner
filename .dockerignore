@@ -1,0 +1,14 @@
+**
+!requirements.txt
+!manage.py
+!planner.toml
+!fuel_planner/
+!fuel_planner/**
+!fixtures/
+!fixtures/los-angeles-dallas.json.gz
+!tests/
+!tests/**
+**/__pycache__/
+**/*.py[cod]
+**/.env*
+**/*.sqlite3*
